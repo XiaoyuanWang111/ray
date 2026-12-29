@@ -479,6 +479,7 @@ class _BaseLanceDatasink(Datasink):
         import warnings
 
         import lance
+        from lance.schema import LanceSchema
 
         if not write_results:
             warnings.warn(
@@ -514,7 +515,11 @@ class _BaseLanceDatasink(Datasink):
         if self.mode in {SaveMode.CREATE, SaveMode.OVERWRITE}:
             for fragment, schema in zip(fragments, schemas):
                 _renumber_fields(fragment, schema, unified_schema)
-            op = lance.LanceOperation.Overwrite(unified_schema, fragments)
+            # A `LanceSchema` has field IDs. Without them, newer versions of Lance
+            # could renumber the fragments again.
+            op = lance.LanceOperation.Overwrite(
+                LanceSchema.from_pyarrow(unified_schema), fragments
+            )
         elif self.mode == SaveMode.APPEND:
             op = lance.LanceOperation.Append(fragments)
         lance.LanceDataset.commit(
