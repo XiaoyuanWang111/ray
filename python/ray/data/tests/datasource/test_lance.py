@@ -385,6 +385,159 @@ def test_lance_write_append_fills_missing_columns_with_null(data_path):
     assert rows[11]["b"] == 41 and rows[11]["c"] is None
 
 
+def _sorted_rows(tbl):
+    return sorted(tbl.to_pylist(), key=lambda row: row["id"])
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param({"id": [1, 2], "name": ["x", "y"]}, id="reordered"),
+        pytest.param({"id": [1, 2]}, id="column_removed"),
+        pytest.param({"name": ["x", "y"], "id": [1, 2], "n": [3, 4]}, id="added"),
+        pytest.param({"name": [3, 4], "id": [1, 2]}, id="other_type"),
+    ],
+)
+def test_lance_overwrite_with_other_columns(data, tmp_path, ray_start_regular_shared):
+    path = str(tmp_path / "table")
+    lance.write_dataset(pa.table({"name": ["old"], "id": [0]}), path)
+
+    new = pa.table(data)
+    ray.data.from_arrow(new).write_lance(path, mode=SaveMode.OVERWRITE)
+
+    tbl = lance.dataset(path).to_table()
+    assert tbl.schema == new.schema
+    assert _sorted_rows(tbl) == new.to_pylist()
+
+
+@pytest.mark.parametrize("min_rows_per_file", [1, 100], ids=["two_tasks", "one_task"])
+@pytest.mark.parametrize(
+    "second, expected",
+    [
+        pytest.param(
+            pa.table({"name": ["y"], "id": [2]}),
+            [{"id": 1, "name": "x"}, {"id": 2, "name": "y"}],
+            id="reordered",
+        ),
+        pytest.param(
+            pa.table({"n": [3], "id": [2]}),
+            [{"id": 1, "name": "x", "n": None}, {"id": 2, "name": None, "n": 3}],
+            id="other_columns",
+        ),
+        pytest.param(
+            pa.table({"name": pa.nulls(1), "id": [2]}),
+            [{"id": 1, "name": "x"}, {"id": 2, "name": None}],
+            id="null_column",
+        ),
+    ],
+)
+def test_lance_write_matches_columns_of_blocks_by_name(
+    min_rows_per_file, second, expected, tmp_path, ray_start_regular_shared
+):
+    path = str(tmp_path / "table")
+    first = pa.table({"id": [1], "name": ["x"]})
+
+    ray.data.from_arrow([first, second]).write_lance(
+        path, min_rows_per_file=min_rows_per_file
+    )
+
+    ds = lance.dataset(path)
+    assert len(ds.get_fragments()) == (2 if min_rows_per_file == 1 else 1)
+    assert _sorted_rows(ds.to_table()) == expected
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [None, pa.schema([("id", pa.int64()), ("value", pa.float64())])],
+    ids=["no_schema", "schema"],
+)
+def test_lance_write_casts_blocks_of_a_task(schema, tmp_path, ray_start_regular_shared):
+    path = str(tmp_path / "table")
+    blocks = [
+        pa.table({"id": [1], "value": [1]}),
+        pa.table({"id": [2], "value": [2.5]}),
+    ]
+
+    ray.data.from_arrow(blocks).write_lance(path, schema=schema)
+
+    assert _sorted_rows(lance.dataset(path).to_table()) == [
+        {"id": 1, "value": 1.0},
+        {"id": 2, "value": 2.5},
+    ]
+
+
+def test_lance_append_casts_to_type_of_table(tmp_path, ray_start_regular_shared):
+    path = str(tmp_path / "table")
+    lance.write_dataset(pa.table({"id": [1], "value": [10]}), path)
+
+    new = pa.table({"id": [2, 3], "value": pa.array([20, 30], pa.int32())})
+    ray.data.from_arrow(new).write_lance(path, mode=SaveMode.APPEND)
+
+    expected = [{"id": i, "value": 10 * i} for i in (1, 2, 3)]
+    assert _sorted_rows(lance.dataset(path).to_table()) == expected
+
+    # 1.5 can't be stored as an integer.
+    with pytest.raises(Exception, match="truncated"):
+        ray.data.from_arrow(pa.table({"id": [4], "value": [1.5]})).write_lance(
+            path, mode=SaveMode.APPEND
+        )
+    assert _sorted_rows(lance.dataset(path).to_table()) == expected
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (pa.array([1]), pa.array([1.5])),
+        (pa.array(["a"]), pa.array(["b"], pa.large_string())),
+        (
+            pa.array([{"a": 1, "b": 2}]),
+            pa.array([{"b": 2, "a": 1}], pa.struct([("b", "int64"), ("a", "int64")])),
+        ),
+    ],
+    ids=["number", "string", "struct_order"],
+)
+def test_lance_write_rejects_other_types_across_tasks(
+    first, second, tmp_path, ray_start_regular_shared
+):
+    path = str(tmp_path / "table")
+    lance.write_dataset(pa.table({"id": [0]}), path)
+    blocks = [pa.table({"value": first}), pa.table({"value": second})]
+
+    with pytest.raises(ValueError, match="'value'.*different types"):
+        ray.data.from_arrow(blocks).write_lance(
+            path, min_rows_per_file=1, mode=SaveMode.OVERWRITE
+        )
+
+    assert lance.dataset(path).to_table().to_pydict() == {"id": [0]}
+
+
+@pytest.mark.parametrize("max_attempts", [1, 2])
+def test_write_fragment_does_not_drop_struct_fields(max_attempts, tmp_path):
+    blocks = [pa.table({"s": [{"a": 1}]}), pa.table({"s": [{"a": 2, "b": 3}]})]
+    path = str(tmp_path / "table")
+
+    def write():
+        return _write_fragment(
+            iter(blocks),
+            path,
+            mode=SaveMode.CREATE,
+            retry_params={
+                "description": _WRITE_LANCE_FRAGMENTS_DESCRIPTION,
+                "match": [],
+                "max_attempts": max_attempts,
+                "max_backoff_s": 0,
+            },
+        )
+
+    if max_attempts == 1:
+        # Only the first block is known when the write starts.
+        with pytest.raises(Exception, match="fields not present in the target"):
+            write()
+    else:
+        [(_, schema)] = write()
+        assert schema.field("s").type.num_fields == 2
+
+
 @pytest.mark.parametrize("data_path", [lazy_fixture("local_path")])
 def test_lance_write_min_rows_per_file(data_path, ray_start_regular_shared):
     schema = pa.schema([pa.field("id", pa.int64()), pa.field("str", pa.string())])

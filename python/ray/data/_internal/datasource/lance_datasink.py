@@ -18,6 +18,7 @@ import pyarrow as pa
 from ray._common.retry import call_with_retry
 from ray.data._internal.arrow_ops.transform_pyarrow import (
     reorder_columns_by_schema,
+    unify_schemas,
 )
 from ray.data._internal.datasource.lance_utils import (
     create_storage_options_provider,
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     import pandas as pd
     from lance import LanceDataset
     from lance.fragment import FragmentMetadata
+    from lance.schema import LanceField
 
 
 _WRITE_LANCE_FRAGMENTS_DESCRIPTION = "write lance fragments"
@@ -130,10 +132,111 @@ def _align_block_to_schema(tbl: "pa.Table", schema: "pa.Schema") -> "pa.Table":
     return tbl.select(schema.names)
 
 
+def _fields_by_path(
+    schema: "pa.Schema",
+) -> Dict[Tuple[Union[str, int], ...], "LanceField"]:
+    """Return Lance's numbered fields for ``schema``, keyed by their path.
+
+    Struct children are named by the path. Children of other nested types are
+    counted, because names such as ``item`` and ``element`` mean the same there.
+    """
+    from lance.schema import LanceSchema
+
+    fields = {}
+
+    def visit(field: "LanceField", path: Tuple[Union[str, int], ...]):
+        fields[path] = field
+        is_struct = pa.types.is_struct(field.to_arrow().type)
+        for i, child in enumerate(field.children()):
+            visit(child, (*path, child.name() if is_struct else i))
+
+    for field in LanceSchema.from_pyarrow(schema).fields():
+        visit(field, (field.name(),))
+    return fields
+
+
+def _cast_block(tbl: "pa.Table", schema: "pa.Schema") -> "pa.Table":
+    """Cast ``tbl``, which has the columns of ``schema``, to the types of ``schema``."""
+    # PyArrow leaves out struct fields that the target type doesn't have.
+    extra = _fields_by_path(tbl.schema).keys() - _fields_by_path(schema).keys()
+    if extra:
+        path = min(extra, key=str)
+        raise ValueError(
+            f"Data has fields not present in the target Lance schema: column "
+            f"{path[0]!r} is {tbl.schema.field(path[0]).type}, but the schema has "
+            f"{schema.field(path[0]).type}."
+        )
+    return tbl.cast(schema)
+
+
+def _is_stored_alike(a: "pa.DataType", b: "pa.DataType") -> bool:
+    """Return whether Lance can read a column written as type ``a`` as type ``b``.
+
+    Children that Lance numbers as fields of their own aren't compared.
+    """
+    if pa.types.is_struct(a) or pa.types.is_map(a):
+        return a.id == b.id
+    if pa.types.is_list(a) or pa.types.is_large_list(a):
+        return pa.types.is_list(b) or pa.types.is_large_list(b)
+    if pa.types.is_fixed_size_list(a) and pa.types.is_fixed_size_list(b):
+        return a.list_size == b.list_size and _is_stored_alike(
+            a.value_type, b.value_type
+        )
+    if pa.types.is_null(a):
+        return not pa.types.is_nested(b) or pa.types.is_fixed_size_list(b)
+    return a == b
+
+
+def _renumber_fields(
+    fragment: "FragmentMetadata",
+    from_schema: "pa.Schema",
+    to_schema: "pa.Schema",
+) -> None:
+    """Make ``fragment``, written with ``from_schema``, readable as ``to_schema``.
+
+    Lance finds the columns of a data file by field ID. Each write task numbers the
+    fields of its own blocks, so one ID can stand for different columns in two
+    fragments. This matches the fields by name instead.
+    """
+    if from_schema.equals(to_schema):
+        return
+
+    to_fields = _fields_by_path(to_schema)
+    field_ids = {}
+    previous_id = -1
+    for path, from_field in _fields_by_path(from_schema).items():
+        to_field = to_fields[path]
+        # Lance can't read the children of a column in another order.
+        in_order = len(path) == 1 or to_field.id() > previous_id
+        if not in_order or not _is_stored_alike(
+            from_field.to_arrow().type, to_field.to_arrow().type
+        ):
+            raise ValueError(
+                f"Can't write column {path[0]!r} to Lance because its blocks have "
+                f"different types: {from_schema.field(path[0]).type} and "
+                f"{to_schema.field(path[0]).type}. Cast the column to one type, or "
+                "pass `schema` to `write_lance`."
+            )
+        field_ids[from_field.id()] = previous_id = to_field.id()
+
+    for file in fragment.files:
+        fields = [field_ids[i] for i in file.fields]
+        if fields == list(file.fields):
+            continue
+        if not file.column_indices:
+            raise ValueError(
+                "Can't write blocks with different columns or column orders to Lance's "
+                "legacy file format. Pass `schema` to `write_lance`, or use a newer "
+                "`data_storage_version`."
+            )
+        file.fields = fields
+
+
 def _write_fragment(
     stream: Iterable[Block],
     uri: str,
     *,
+    mode: SaveMode = SaveMode.APPEND,
     schema: Optional["pa.Schema"] = None,
     fill_missing_columns: bool = False,
     max_rows_per_file: int = 64 * 1024 * 1024,
@@ -163,10 +266,18 @@ def _write_fragment(
         return []
 
     if schema is None:
-        if isinstance(first, pd.DataFrame):
-            schema = pa.Schema.from_pandas(first).remove_metadata()
-        else:
-            schema = first.schema
+        # Only the first block of a stream that can't be replayed is known here.
+        blocks = stream_factory() if max_attempts > 1 else [first]
+        schema = unify_schemas(
+            [
+                pa.Schema.from_pandas(block).remove_metadata()
+                if isinstance(block, pd.DataFrame)
+                else block.schema
+                for block in blocks
+            ],
+            promote_types=True,
+        )
+        fill_missing_columns = True
         if len(schema.names) == 0:
             # Empty table.
             schema = None
@@ -178,11 +289,16 @@ def _write_fragment(
             # each block must expose exactly `schema`'s fields, in order.
             if schema is not None:
                 if fill_missing_columns:
-                    # Append can write a subset of the dataset's columns: align
-                    # to `schema`, null-filling the columns the block omits.
+                    # Append can write a subset of the dataset's columns, and
+                    # blocks can have different columns: align to `schema`,
+                    # null-filling the columns the block omits.
                     tbl = _align_block_to_schema(tbl, schema)
                 else:
                     tbl = reorder_columns_by_schema(tbl, schema)
+                # The reader doesn't check the types: Lance would read the buffers
+                # of a block with other types as if they had `schema`'s types.
+                if not tbl.schema.equals(schema):
+                    tbl = _cast_block(tbl, schema)
             yield from tbl.to_batches()
 
     max_bytes_per_file = (
@@ -203,6 +319,9 @@ def _write_fragment(
             reader,
             uri,
             schema=schema,
+            # "append" uses the field IDs of the dataset at `uri`. "overwrite" numbers
+            # the fields of `schema`, and doesn't need a dataset or change one.
+            mode="append" if mode == SaveMode.APPEND else "overwrite",
             max_rows_per_file=max_rows_per_file,
             max_rows_per_group=max_rows_per_group,
             max_bytes_per_file=max_bytes_per_file,
@@ -383,9 +502,7 @@ class _BaseLanceDatasink(Datasink):
             for fragment_str, schema_str in batch:
                 fragment = pickle.loads(fragment_str)
                 fragments.append(fragment)
-                schema = pickle.loads(schema_str)
-                if schema is not None:
-                    schemas.append(schema)
+                schemas.append(pickle.loads(schema_str))
         # Skip commit when there are no fragments/schemas to commit.
         if not schemas:
             return
@@ -395,6 +512,8 @@ class _BaseLanceDatasink(Datasink):
             return
 
         if self.mode in {SaveMode.CREATE, SaveMode.OVERWRITE}:
+            for fragment, schema in zip(fragments, schemas):
+                _renumber_fields(fragment, schema, unified_schema)
             op = lance.LanceOperation.Overwrite(unified_schema, fragments)
         elif self.mode == SaveMode.APPEND:
             op = lance.LanceOperation.Append(fragments)
@@ -502,6 +621,7 @@ class LanceDatasink(_BaseLanceDatasink):
         fragments_and_schema = _write_fragment(
             blocks,
             self.uri,
+            mode=self.mode,
             schema=self.schema,
             fill_missing_columns=(self.mode == SaveMode.APPEND),
             max_rows_per_file=self.max_rows_per_file,
