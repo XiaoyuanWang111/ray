@@ -38,8 +38,9 @@ def maybe_convert_ndarray_to_list(
     elif isinstance(params, list):
         return [maybe_convert_ndarray_to_list(v) for v in params]
     elif isinstance(params, np.ndarray):
-        # The items of an object array can hold more arrays.
-        return maybe_convert_ndarray_to_list(params.tolist())
+        items = params.tolist()
+        # Only the items of an object array can hold more arrays.
+        return maybe_convert_ndarray_to_list(items) if params.dtype == object else items
     return params
 
 
