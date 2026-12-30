@@ -371,6 +371,35 @@ def test_simple_imputer(strategy, dataset):
     assert_no_nulls(rows, "num")
 
 
+@pytest.mark.parametrize("output_columns", [None, ["filled"]])
+@pytest.mark.parametrize(
+    "kwargs, fill",
+    [
+        ({"strategy": "mean"}, 0.75),
+        ({"strategy": "constant", "fill_value": 0.5}, 0.5),
+        ({"strategy": "most_frequent"}, 1),
+        ({"strategy": "constant", "fill_value": 3}, 3),
+    ],
+)
+def test_simple_imputer_keeps_the_fraction_in_an_integer_column(
+    kwargs, fill, output_columns
+):
+    # The second block has no nulls, so both blocks have to agree on a type.
+    blocks = [
+        pa.table({"n": pa.array(values, type=pa.int64())})
+        for values in ([1, None, 0], [1, 1])
+    ]
+    imputer = SimpleImputer(columns=["n"], output_columns=output_columns, **kwargs)
+    ds = imputer.fit_transform(ray.data.from_arrow(blocks)).materialize()
+
+    name = output_columns[0] if output_columns else "n"
+    assert _column(ds.take_all(), name) == [1, fill, 0, 1, 1]
+    expected_type = pa.float64() if isinstance(fill, float) else pa.int64()
+    assert [block.schema.field(name).type for block in ray.get(ds.to_arrow_refs())] == [
+        expected_type
+    ] * 2
+
+
 # ---------------------------------------------------------------------------
 # categorical encoders: a null must raise the *documented* error
 # ---------------------------------------------------------------------------

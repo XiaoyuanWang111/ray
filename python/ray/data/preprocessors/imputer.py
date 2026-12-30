@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import is_categorical_dtype
+from pandas.api.types import is_categorical_dtype, is_float, is_integer_dtype
 
 from ray.data.aggregate import Mean, TopKUnique
 from ray.data.preprocessor import SerializablePreprocessorBase
@@ -222,6 +222,18 @@ class SimpleImputer(SerializablePreprocessorBase):
                     and value not in df[output_column].cat.categories
                 ):
                     df[output_column] = df[output_column].cat.add_categories([value])
+
+                dtype = df.dtypes[output_column]
+                if (
+                    isinstance(dtype, pd.ArrowDtype)
+                    and is_integer_dtype(dtype)
+                    and is_float(value)
+                ):
+                    # `fillna` would cast the value to the integer type of the
+                    # column and cut off its fraction.
+                    df[output_column] = df[output_column].to_numpy(
+                        dtype=np.float64, na_value=np.nan
+                    )
 
                 df.fillna({output_column: value}, inplace=True)
 
