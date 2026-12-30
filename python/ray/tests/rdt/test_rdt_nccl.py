@@ -13,8 +13,15 @@ class GPUTestActor:
     def echo(self, data):
         return data.to("cuda")
 
+    @ray.method(tensor_transport="nccl")
+    def transpose(self, data):
+        return data.to("cuda").t()
+
     def sum(self, data):
         return data.sum().item()
+
+    def to_cpu(self, data):
+        return data.cpu()
 
 
 @pytest.mark.parametrize("ray_start_regular", [{"num_gpus": 2}], indirect=True)
@@ -33,6 +40,16 @@ def test_p2p(ray_start_regular):
     # Trigger tensor transfer from src to dst actor
     remote_sum = ray.get(dst_actor.sum.remote(rdt_ref))
     assert tensor.sum().item() == remote_sum
+
+
+@pytest.mark.parametrize("ray_start_regular", [{"num_gpus": 2}], indirect=True)
+def test_p2p_non_contiguous(ray_start_regular):
+    actors = [GPUTestActor.remote() for _ in range(2)]
+    create_collective_group(actors, backend="nccl")
+
+    tensor = torch.arange(12).reshape(3, 4)
+    result = ray.get(actors[1].to_cpu.remote(actors[0].transpose.remote(tensor)))
+    assert torch.equal(result, tensor.t())
 
 
 if __name__ == "__main__":

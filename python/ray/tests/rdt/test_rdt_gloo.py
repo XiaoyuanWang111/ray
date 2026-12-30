@@ -260,6 +260,31 @@ def test_p2p(ray_start_regular):
     assert ray.get(result) == pytest.approx(medium_tensor * 2)
 
 
+@pytest.mark.parametrize(
+    "tensor",
+    [
+        torch.arange(12).reshape(3, 4).t(),
+        torch.arange(12).reshape(3, 4)[:, ::2],
+        torch.arange(3).reshape(3, 1).expand(3, 4),
+    ],
+    ids=["transposed", "strided", "expanded"],
+)
+def test_p2p_non_contiguous(ray_start_regular, tensor):
+    @ray.remote
+    class Sender:
+        @ray.method(tensor_transport="gloo")
+        def send(self):
+            # Arguments of a task arrive as contiguous tensors.
+            assert not tensor.is_contiguous()
+            return tensor
+
+    sender, receiver = Sender.remote(), GPUTestActor.remote()
+    create_collective_group([sender, receiver], backend="gloo")
+
+    result = ray.get(receiver.double.remote(sender.send.remote()))
+    assert torch.equal(result, tensor * 2)
+
+
 def test_p2p_errors_before_group_creation(ray_start_regular):
     world_size = 2
     actors = [GPUTestActor.remote() for _ in range(world_size)]

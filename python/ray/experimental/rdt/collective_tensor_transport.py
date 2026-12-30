@@ -169,8 +169,10 @@ class CollectiveTensorTransport(TensorTransportManager):
                 raise ValueError(
                     f"tensor device {tensor.device} does not match device {device}"
                 )
+            # NCCL sends numel() elements from the address of the tensor and ignores
+            # its strides, while the receiver always fills a contiguous tensor.
             collective.send(
-                tensor,
+                tensor.contiguous(),
                 communicator_metadata.dst_rank,
                 communicator_metadata.communicator_name,
             )
