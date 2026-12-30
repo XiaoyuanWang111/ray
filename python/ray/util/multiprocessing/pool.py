@@ -8,20 +8,19 @@ import queue
 import sys
 import threading
 import time
+import weakref
 from multiprocessing import TimeoutError
-from typing import Any, Callable, Dict, Hashable, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import ray
 from ray._common.usage import usage_lib
 from ray.util import log_once
 
 try:
-    from joblib._parallel_backends import SafeFunction
     from joblib.parallel import BatchedCalls, parallel_backend
 except ImportError:
     BatchedCalls = None
     parallel_backend = None
-    SafeFunction = None
 
 
 logger = logging.getLogger(__name__)
@@ -29,47 +28,47 @@ logger = logging.getLogger(__name__)
 RAY_ADDRESS_ENV = "RAY_ADDRESS"
 
 
-def _put_in_dict_registry(
-    obj: Any, registry_hashable: Dict[Hashable, ray.ObjectRef]
-) -> ray.ObjectRef:
-    if obj not in registry_hashable:
-        ret = ray.put(obj)
-        registry_hashable[obj] = ret
-    else:
-        ret = registry_hashable[obj]
-    return ret
+# Smaller arguments travel inside the task, which is cheaper than an object of
+# their own. Matches Ray's default `max_direct_call_object_size`.
+MIN_SHARED_ARGUMENT_SIZE = 100 * 1024
+
+# Maps the id of an argument to a weak reference to it and its ObjectRef.
+ArgumentRegistry = Dict[int, Tuple[weakref.ref, ray.ObjectRef]]
 
 
-def _put_in_list_registry(
-    obj: Any, registry: List[Tuple[Any, ray.ObjectRef]]
-) -> ray.ObjectRef:
-    try:
-        ret = next((ref for o, ref in registry if o is obj))
-    except StopIteration:
-        ret = ray.put(obj)
-        registry.append((obj, ret))
-    return ret
+def _get_size(obj: Any) -> int:
+    """Return the size of an object in bytes.
+
+    `getsizeof` leaves out the data of array views and of SciPy sparse matrices.
+    """
+    for array in (obj, getattr(obj, "data", None)):
+        nbytes = getattr(array, "nbytes", None)
+        if isinstance(nbytes, int):
+            return nbytes
+    return sys.getsizeof(obj)
 
 
-def ray_put_if_needed(
-    obj: Any,
-    registry: Optional[List[Tuple[Any, ray.ObjectRef]]] = None,
-    registry_hashable: Optional[Dict[Hashable, ray.ObjectRef]] = None,
-) -> ray.ObjectRef:
-    """ray.put obj in object store if it's not an ObjRef and bigger than 100 bytes,
-    with support for list and dict registries"""
-    if isinstance(obj, ray.ObjectRef) or sys.getsizeof(obj) < 100:
+def ray_put_if_needed(obj: Any, registry: ArgumentRegistry) -> Any:
+    """Return an ObjectRef for a large argument, putting each object only once.
+
+    Objects are told apart by identity, because equal objects can differ in type.
+    An entry lives as long as its object, so arguments made for a single task
+    don't pile up in memory. Objects without support for weak references, such as
+    lists, are returned unchanged.
+    """
+    key = id(obj)
+    if key in registry:
+        return registry[key][1]
+
+    if isinstance(obj, ray.ObjectRef) or _get_size(obj) < MIN_SHARED_ARGUMENT_SIZE:
         return obj
-    ret = obj
-    if registry_hashable is not None:
-        try:
-            ret = _put_in_dict_registry(obj, registry_hashable)
-        except TypeError:
-            if registry is not None:
-                ret = _put_in_list_registry(obj, registry)
-    elif registry is not None:
-        ret = _put_in_list_registry(obj, registry)
-    return ret
+    try:
+        weak_obj = weakref.ref(obj, lambda _: registry.pop(key, None))
+    except TypeError:
+        return obj
+    ref = ray.put(obj)
+    registry[key] = (weak_obj, ref)
+    return ref
 
 
 def ray_get_if_needed(obj: Any) -> Any:
@@ -85,35 +84,22 @@ if BatchedCalls is not None:
         """Joblib's BatchedCalls with basic Ray object store management
 
         This functionality is provided through the put_items_in_object_store,
-        which uses external registries (list and dict) containing objects
-        and their ObjectRefs."""
+        which uses an external registry of objects and their ObjectRefs."""
 
-        def put_items_in_object_store(
-            self,
-            registry: Optional[List[Tuple[Any, ray.ObjectRef]]] = None,
-            registry_hashable: Optional[Dict[Hashable, ray.ObjectRef]] = None,
-        ):
-            """Puts all applicable (kw)args in self.items in object store
+        def put_items_in_object_store(self, registry: ArgumentRegistry):
+            """Replaces the large (kw)args in self.items with ObjectRefs.
 
-            Takes two registries - list for unhashable objects and dict
-            for hashable objects. The registries are a part of a Pool object.
-            The method iterates through all entries in items list (usually,
-            there will be only one, but the number depends on joblib Parallel
-            settings) and puts all of the args and kwargs into the object
-            store, updating the registries.
-            If an arg or kwarg is already in a registry, it will not be
-            put again, and instead, the cached object ref will be used."""
-            new_items = []
-            for func, args, kwargs in self.items:
-                args = [
-                    ray_put_if_needed(arg, registry, registry_hashable) for arg in args
-                ]
-                kwargs = {
-                    k: ray_put_if_needed(v, registry, registry_hashable)
-                    for k, v in kwargs.items()
-                }
-                new_items.append((func, args, kwargs))
-            self.items = new_items
+            There is usually one item, but the number depends on the settings of
+            joblib's Parallel. The registry belongs to the Pool, so an argument
+            that several batches share is put into the object store once."""
+            self.items = [
+                (
+                    func,
+                    [ray_put_if_needed(arg, registry) for arg in args],
+                    {k: ray_put_if_needed(v, registry) for k, v in kwargs.items()},
+                )
+                for func, args, kwargs in self.items
+            ]
 
         def __call__(self):
             # Exactly the same as in BatchedCalls, with the
@@ -589,8 +575,7 @@ class Pool:
         self._initargs = initargs
         self._maxtasksperchild = maxtasksperchild or -1
         self._actor_deletion_ids = []
-        self._registry: List[Tuple[Any, ray.ObjectRef]] = []
-        self._registry_hashable: Dict[Hashable, ray.ObjectRef] = {}
+        self._registry: ArgumentRegistry = {}
         self._current_index = 0
         self._ray_remote_args = ray_remote_args or {}
         self._pool_actor = None
@@ -741,45 +726,26 @@ class Pool:
         """
 
         self._check_running()
-        func = self._convert_to_ray_batched_calls_if_needed(func)
         object_ref = self._run_batch(self._next_actor_index(), func, [(args, kwargs)])
         return AsyncResult([object_ref], callback, error_callback, single_result=True)
 
-    def _convert_to_ray_batched_calls_if_needed(self, func: Callable) -> Callable:
-        """Convert joblib's BatchedCalls to RayBatchedCalls for ObjectRef caching.
+    def _share_joblib_arguments(self, func: Callable) -> Callable:
+        """Send the large arguments of joblib's BatchedCalls through the object store.
 
-        This converts joblib's BatchedCalls callable, which is a collection of
-        functions with their args and kwargs to be ran sequentially in an
-        Actor, to a RayBatchedCalls callable, which provides identical
-        functionality in addition to a method which ensures that common
-        args and kwargs are put into the object store just once, saving time
-        and memory. That method is then ran.
-
-        If func is not a BatchedCalls instance, it is returned without changes.
-
-        The ObjectRefs are cached inside two registries (_registry and
-        _registry_hashable), which are common for the entire Pool and are
-        cleaned on close."""
-        if RayBatchedCalls is None:
+        A BatchedCalls is a list of functions with their args and kwargs that one
+        actor runs in turn. The RayBatchedCalls returned for it does the same with
+        ObjectRefs in place of the large arguments, which saves time and memory
+        when batches share them. Any other callable is returned unchanged."""
+        if BatchedCalls is None or not isinstance(func, BatchedCalls):
             return func
-        orginal_func = func
-        # SafeFunction is a Python 2 leftover and can be
-        # safely removed.
-        if isinstance(func, SafeFunction):
-            func = func.func
-        if isinstance(func, BatchedCalls):
-            func = RayBatchedCalls(
-                func.items,
-                (func._backend, func._n_jobs),
-                func._reducer_callback,
-                func._pickle_cache,
-            )
-            # go through all the items and replace args and kwargs with
-            # ObjectRefs, caching them in registries
-            func.put_items_in_object_store(self._registry, self._registry_hashable)
-        else:
-            func = orginal_func
-        return func
+        shared = RayBatchedCalls(
+            func.items,
+            (func._backend, func._n_jobs),
+            func._reducer_callback,
+            func._pickle_cache,
+        )
+        shared.put_items_in_object_store(self._registry)
+        return shared
 
     def _calculate_chunksize(self, iterable):
         chunksize, extra = divmod(len(iterable), len(self._actor_pool) * 4)
@@ -986,7 +952,6 @@ class Pool:
         """
 
         self._registry.clear()
-        self._registry_hashable.clear()
         for actor, _ in self._actor_pool:
             self._stop_actor(actor)
         self._closed = True

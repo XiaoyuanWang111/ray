@@ -1,5 +1,5 @@
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from joblib import Parallel
 from joblib._parallel_backends import MultiprocessingBackend
@@ -94,3 +94,18 @@ class RayBackend(MultiprocessingBackend):
             ray_cpus = int(ray._private.state.cluster_resources()["CPU"])
             eff_n_jobs = ray_cpus
         return eff_n_jobs
+
+    def start_call(self):
+        super().start_call()
+        # A reused `Parallel` keeps its pool, but its arguments may have been
+        # modified since the last call.
+        if self._pool is not None:
+            self._pool._registry.clear()
+
+    def submit(self, func: Callable, callback: Optional[Callable] = None):
+        """Schedule a batch of calls (joblib 1.5 and later)."""
+        return super().submit(self._pool._share_joblib_arguments(func), callback)
+
+    def apply_async(self, func: Callable, callback: Optional[Callable] = None):
+        """Schedule a batch of calls (joblib before 1.5)."""
+        return super().apply_async(self._pool._share_joblib_arguments(func), callback)

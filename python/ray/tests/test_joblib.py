@@ -2,11 +2,14 @@ import os
 import pickle
 import sys
 import time
+import weakref
 from unittest import mock
 
 import joblib
 import numpy as np
+import pandas as pd
 import pytest
+import scipy.sparse
 from sklearn.datasets import load_digits, load_iris
 from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
 from sklearn.kernel_approximation import Nystroem, RBFSampler
@@ -49,7 +52,7 @@ def test_svm_single_node(shutdown_only):
         def _terminate_backend(self):
             if self._backend is not None:
                 # test ObjectRef caching (PR #16879)
-                assert any(o is digits.data for o, ref in self._backend._pool._registry)
+                assert id(digits.data) in self._backend._pool._registry
                 self._backend.terminate()
 
     model = SVC(kernel="rbf")
@@ -74,7 +77,7 @@ def test_svm_multiple_nodes(ray_start_cluster_2_nodes):
         def _terminate_backend(self):
             if self._backend is not None:
                 # test ObjectRef caching (PR #16879)
-                assert any(o is digits.data for o, ref in self._backend._pool._registry)
+                assert id(digits.data) in self._backend._pool._registry
                 self._backend.terminate()
 
     model = SVC(kernel="rbf")
@@ -172,6 +175,98 @@ def test_cross_validation(shutdown_only):
     assert len(accuracy) == 5
     for result in accuracy:
         assert result > 0.95
+
+
+@pytest.mark.parametrize(
+    "make_argument",
+    [
+        lambda: np.ones((500, 200)),
+        lambda: np.ones((2, 500, 200))[1],
+        lambda: pd.DataFrame(np.ones((500, 200))),
+        lambda: scipy.sparse.csr_matrix(np.ones((500, 200))),
+    ],
+    ids=["array", "view", "data_frame", "sparse_matrix"],
+)
+def test_large_argument_is_put_once(shutdown_only, make_argument):
+    """Batches that share a large argument also share one copy of it."""
+    ray.init(num_cpus=2)
+    register_ray()
+    argument = make_argument()
+
+    with mock.patch.object(ray, "put", wraps=ray.put) as put:
+        with joblib.parallel_backend("ray", n_jobs=2):
+            results = joblib.Parallel(batch_size=1)(
+                joblib.delayed(np.shape)(argument) for _ in range(10)
+            )
+
+    assert results == [(500, 200)] * 10
+    assert sum(call.args[0] is argument for call in put.call_args_list) == 1
+
+
+def test_small_argument_is_not_put(shutdown_only):
+    """A small argument is cheaper to send with the batch."""
+    ray.init(num_cpus=2)
+    register_ray()
+    array = np.arange(10)
+
+    with mock.patch.object(ray, "put", wraps=ray.put) as put:
+        with joblib.parallel_backend("ray", n_jobs=2):
+            results = joblib.Parallel(batch_size=1)(
+                joblib.delayed(np.take)(array, i) for i in range(10)
+            )
+
+    assert results == list(range(10))
+    assert not any(call.args[0] is array for call in put.call_args_list)
+
+
+def test_argument_modified_between_calls(shutdown_only):
+    """A reused `Parallel` sends the current values of an array, not the first ones."""
+    ray.init(num_cpus=2)
+    register_ray()
+    array = np.zeros(100_000)
+
+    results = []
+    with joblib.parallel_backend("ray", n_jobs=2), joblib.Parallel() as parallel:
+        for _ in range(3):
+            array += 1
+            results.extend(parallel([joblib.delayed(np.max)(array)]))
+
+    assert results == [1, 2, 3]
+
+
+def test_equal_arguments_of_other_types(shutdown_only):
+    """Equal arguments aren't replaced with each other."""
+    ray.init(num_cpus=2)
+    register_ray()
+
+    def element_type(values):
+        return type(values[0])
+
+    with joblib.parallel_backend("ray", n_jobs=2):
+        results = joblib.Parallel()(
+            joblib.delayed(element_type)((value,) * 20_000) for value in (1, 1.0, True)
+        )
+
+    assert results == [int, float, bool]
+
+
+def test_arguments_of_finished_batches_are_released(shutdown_only):
+    """Arguments made for one batch don't stay in memory until the last batch."""
+    ray.init(num_cpus=2)
+    register_ray()
+    arrays = []
+
+    def make_calls():
+        for i in range(20):
+            array = np.full(100_000, i)
+            arrays.append(weakref.ref(array))
+            # At most a few batches are dispatched ahead of the running ones.
+            assert sum(ref() is not None for ref in arrays) < 10
+            yield joblib.delayed(np.max)(array)
+
+    with joblib.parallel_backend("ray", n_jobs=2):
+        parallel = joblib.Parallel(batch_size=1, pre_dispatch=2)
+        assert parallel(make_calls()) == list(range(20))
 
 
 def test_ray_remote_args(shutdown_only):
