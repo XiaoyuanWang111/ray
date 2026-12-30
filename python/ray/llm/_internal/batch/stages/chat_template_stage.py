@@ -13,6 +13,27 @@ from ray.llm._internal.common.utils.download_utils import (
 )
 
 
+def _drop_none_keys(message: Dict[str, Any]) -> Dict[str, Any]:
+    """Remove the keys that Arrow added to a message, its content parts and tool calls.
+
+    Arrow gives each dict in a column the keys of all others, with None. Templates
+    check which keys a dict has, and some fail on `"tool_calls": None`. A None that the
+    user wrote looks the same. For `content`, which is None in some messages with tool
+    calls, use an empty string, since some templates need the key.
+    """
+
+    def drop(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: drop(v) for k, v in value.items() if v is not None}
+        if isinstance(value, list):
+            return [drop(v) for v in value]
+        return value
+
+    if message.get("content", "") is None:
+        message = {**message, "content": ""}
+    return drop(message)
+
+
 class ChatTemplateUDF(StatefulStageUDF):
     def __init__(
         self,
@@ -83,13 +104,16 @@ class ChatTemplateUDF(StatefulStageUDF):
             # will fallback to use pickle for serialization. In this case,
             # the "messages" column is already a list of dicts and does not
             # have .tolist() method.
-            if hasattr(row["messages"], "tolist"):
+            from_arrow = hasattr(row["messages"], "tolist")
+            if from_arrow:
                 conversation = row["messages"].tolist()
             else:
                 conversation = row["messages"]
             # Nested lists, such as the content parts and tool calls of a message, are
             # ndarrays too. Transformers renders those as the text "<ndarray>".
             conversation = maybe_convert_ndarray_to_list(conversation)
+            if from_arrow:
+                conversation = [_drop_none_keys(message) for message in conversation]
             add_generation_prompt = self._should_add_generation_prompt(conversation)
             # If we don't add a generation prompt, we should continue the final message.
             continue_final_message = not add_generation_prompt

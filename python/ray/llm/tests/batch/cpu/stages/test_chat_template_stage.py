@@ -2,6 +2,7 @@ import shutil
 import sys
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -54,15 +55,32 @@ async def test_chat_template_udf_basic(mock_tokenizer_setup):
     mock_tokenizer.apply_chat_template.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [
+            {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+            {"role": "user", "content": [{"type": "text", "text": "How are you?"}]},
+        ],
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "weather", "arguments": {"city": "Paris"}}},
+                    {"function": {"name": "time", "arguments": {"zone": "CET"}}},
+                ],
+            },
+        ],
+    ],
+    ids=["parts", "tool_calls"],
+)
 @pytest.mark.asyncio
-async def test_chat_template_udf_nested_lists(mock_tokenizer_setup):
+async def test_chat_template_udf_messages_from_arrow(mock_tokenizer_setup, messages):
     """The template gets the messages as they were before Ray Data stored them."""
     mock_tokenizer = mock_tokenizer_setup
     mock_tokenizer.apply_chat_template.return_value = "prompt"
-    messages = [
-        {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
-        {"role": "user", "content": [{"type": "text", "text": "How are you?"}]},
-    ]
     table = pa.table({"__data": [{"messages": messages}]})
     batch = BlockAccessor.for_block(table).to_batch_format("numpy")
 
@@ -77,6 +95,25 @@ async def test_chat_template_udf_nested_lists(mock_tokenizer_setup):
     # A comparison with `==` accepts an ndarray of one item, repr doesn't.
     conversation = mock_tokenizer.apply_chat_template.call_args.args[0]
     assert repr(conversation) == repr(messages)
+
+
+@pytest.mark.asyncio
+async def test_chat_template_udf_content_none(mock_tokenizer_setup):
+    """A message without content keeps the key, which templates need."""
+    mock_tokenizer = mock_tokenizer_setup
+    mock_tokenizer.apply_chat_template.return_value = "prompt"
+    tool_calls = [{"function": {"name": "weather", "arguments": {"city": "Paris"}}}]
+    messages = [{"role": "assistant", "content": None, "tool_calls": tool_calls}]
+    udf = ChatTemplateUDF(
+        data_column="__data",
+        expected_input_keys=["messages"],
+        model="test-model",
+    )
+    async for _ in udf({"__data": [{"messages": np.array(messages)}]}):
+        pass
+
+    conversation = mock_tokenizer.apply_chat_template.call_args.args[0]
+    assert conversation == [{**messages[0], "content": ""}]
 
 
 @pytest.mark.asyncio
