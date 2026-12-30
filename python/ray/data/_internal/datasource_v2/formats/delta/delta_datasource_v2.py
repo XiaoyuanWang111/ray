@@ -52,6 +52,9 @@ from ray.data._internal.datasource_v2.formats.delta.delta_scanner import (
 from ray.data._internal.datasource_v2.formats.parquet.parquet_datasource_v2 import (
     make_row_group_bin_packer,
 )
+from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
+    IGNORED_SCAN_OPTIONS,
+)
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
     DatasourceCategory,
     DataSourceWithMetadata,
@@ -93,19 +96,6 @@ logger = logging.getLogger(__name__)
 # protocol asks nothing of readers. The V1 reader refuses these tables too.
 _SUPPORTED_READER_FEATURES = frozenset(
     {"timestampNtz", "columnMapping", "v2Checkpoint", "vacuumProtocolCheck"}
-)
-
-# PyArrow scan options that only tune how the V1 reader read; the V2 reader
-# sets its own batch size, readahead and threads, so it ignores them.
-_IGNORED_SCAN_OPTIONS = frozenset(
-    {
-        "batch_size",
-        "batch_readahead",
-        "fragment_readahead",
-        "use_threads",
-        "cache_metadata",
-        "memory_pool",
-    }
 )
 
 _INT32_MAX = 2**31 - 1
@@ -255,11 +245,11 @@ def check_delta_scan_options(arrow_parquet_args: Dict[str, Any]) -> None:
             "`filter=` on `read_delta` is not supported. Use "
             "`ray.data.read_delta(path).filter(expr=expr)` instead."
         )
-    unsupported = sorted(set(arrow_parquet_args) - _IGNORED_SCAN_OPTIONS)
+    unsupported = sorted(set(arrow_parquet_args) - IGNORED_SCAN_OPTIONS)
     if unsupported:
         raise ValueError(
             f"`read_delta` doesn't take the PyArrow scan options {unsupported}. "
-            f"It accepts only {sorted(_IGNORED_SCAN_OPTIONS)}, and ignores them."
+            f"It accepts only {sorted(IGNORED_SCAN_OPTIONS)}, and ignores them."
         )
     if arrow_parquet_args:
         logger.warning(
@@ -544,6 +534,9 @@ class DeltaDatasourceV2(DataSourceWithMetadata[FileManifest]):
             synthesized_columns=self._synthesized_columns,
             shuffle=self._shuffle_config,
             target_block_size=DataContext.get_current().target_max_block_size,
+            # Delta's timestamps are in microseconds. Spark stores them as INT96,
+            # which PyArrow reads in nanoseconds by default, up to the year 2262.
+            parquet_format_kwargs={"coerce_int96_timestamp_unit": "us"},
             table_uri=self._snapshot.table_uri,
             version=self._snapshot.version,
             version_pinned_by_caller=self._version_pinned_by_caller,

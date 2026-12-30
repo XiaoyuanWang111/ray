@@ -39,6 +39,7 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_scanner import (
     ParquetScanner,
 )
 from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
+    arrow_schema,
     check_for_legacy_tensor_type,
 )
 from ray.data._internal.datasource_v2.interfaces.datasource_v2 import (
@@ -109,13 +110,13 @@ def _read_parquet_metadata(
 
 
 def _read_parquet_schema(
-    path: str, filesystem: "FileSystem", size: Optional[int]
+    path: str,
+    filesystem: "FileSystem",
+    size: Optional[int],
+    format_kwargs: Optional[Dict[str, Any]] = None,
 ) -> pa.Schema:
-    if filesystem is None:
-        import pyarrow.parquet as pq
-
-        return pq.read_schema(path)
-    return _read_parquet_metadata(path, filesystem, size).schema.to_arrow_schema()
+    metadata = _read_parquet_metadata(path, filesystem, size)
+    return arrow_schema(metadata, format_kwargs or {})
 
 
 def _read_parquet_schema_metadata(
@@ -148,7 +149,6 @@ class ParquetDatasourceV2(FileDataSourceV2):
             raise ValueError. Non-default names must not match partition fields.
         include_row_hash: Whether to add deterministic row hashes.
         shuffle: File or row-group shuffle configuration.
-        arrow_parquet_args: Parquet arguments retained by the datasource.
         schema: Optional schema override for file columns.
         parquet_format_kwargs: Options passed to the PyArrow Parquet format.
     """
@@ -165,7 +165,6 @@ class ParquetDatasourceV2(FileDataSourceV2):
         include_paths: Union[bool, str] = False,
         include_row_hash: bool = False,
         shuffle: Optional[Union[Literal["files"], "FileShuffleConfig"]] = None,
-        arrow_parquet_args: Optional[dict] = None,
         schema: Optional[pa.Schema] = None,
         parquet_format_kwargs: Optional[dict] = None,
     ):
@@ -245,10 +244,9 @@ class ParquetDatasourceV2(FileDataSourceV2):
             synthesized_columns.append(RowHashColumn())
         self._synthesized_columns = tuple(synthesized_columns)
         self._shuffle = shuffle
-        self._arrow_parquet_args = arrow_parquet_args or {}
-        # ``pds.ParquetFileFormat`` kwargs forwarded from the deprecated
-        # ``read_parquet(dataset_kwargs=...)`` arg. Spread into the format
-        # built by ``ParquetFileReader._make_format``.
+        # ``pds.ParquetFileFormat`` kwargs, from ``read_parquet``'s PyArrow
+        # options. Spread into the format built by
+        # ``ParquetFileReader._make_format``.
         self._parquet_format_kwargs = parquet_format_kwargs or {}
         # User-supplied schema override. When set, ``infer_schema`` returns
         # it verbatim (plus partition/path augmentation) rather than reading
@@ -389,7 +387,9 @@ class ParquetDatasourceV2(FileDataSourceV2):
         else:
 
             def _read_schema(path: str):
-                return _read_parquet_schema(path, filesystem, file_sizes[path])
+                return _read_parquet_schema(
+                    path, filesystem, file_sizes[path], self._parquet_format_kwargs
+                )
 
             schema = infer_schema_from_files(
                 sample_paths,
@@ -407,6 +407,7 @@ class ParquetDatasourceV2(FileDataSourceV2):
         if (
             type(self).infer_schema is not ParquetDatasourceV2.infer_schema
             or self._user_schema is not None
+            or self._parquet_format_kwargs
             or not len(sample)
         ):
             return self.infer_schema(sample)
@@ -430,6 +431,7 @@ class ParquetDatasourceV2(FileDataSourceV2):
             type(self).infer_full_schema is ParquetDatasourceV2.infer_full_schema
             and type(self).infer_schema is ParquetDatasourceV2.infer_schema
             and self._user_schema is None
+            and not self._parquet_format_kwargs
             and _metadata_cache_enabled()
         )
 

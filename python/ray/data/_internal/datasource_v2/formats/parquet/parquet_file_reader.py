@@ -65,6 +65,7 @@ from ray.data._internal.datasource_v2.formats.parquet.parquet_utils import (
     _resolve_leaf_column_indices,
     _resolve_read_columns,
     _row_group_uncompressed_size,
+    fragment_scan_options,
     read_format_kwargs,
 )
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
@@ -356,8 +357,8 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             parquet_format_kwargs: Extra kwargs spread into
                 :class:`pyarrow.dataset.ParquetFileFormat` (e.g.
                 ``coerce_int96_timestamp_unit``, ``pre_buffer``,
-                ``dictionary_columns``). Used to forward the deprecated
-                ``dataset_kwargs`` arg on the V2 path.
+                ``dictionary_columns``), from ``read_parquet``'s PyArrow
+                options.
             min_max_columns: Columns that only a ``min()`` or ``max()`` reads.
                 Row groups whose statistics give them are answered with rows
                 built from those statistics instead of being read; under a
@@ -805,6 +806,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             )
 
         batch_size = scanner_kwargs.get("batch_size")
+        scan_options = fragment_scan_options(self._parquet_format_kwargs)
 
         pf = pq.ParquetFile(
             fragment.path,
@@ -812,6 +814,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
             coerce_int96_timestamp_unit=self._parquet_format_kwargs.get(
                 "coerce_int96_timestamp_unit"
             ),
+            page_checksum_verification=scan_options.page_checksum_verification,
         )
 
         # Scope the safe batch-size calculation to the columns actually being
@@ -955,8 +958,12 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         # meaningful bytes per round-trip. Tunable via env var for
         # workloads that need a different point on the latency/memory-
         # peak curve.
+        #
+        # A scanner takes these options instead of the format's, so they include
+        # the ones the caller set, such as ``page_checksum_verification``.
         kwargs: dict = {
-            "fragment_scan_options": pds.ParquetFragmentScanOptions(
+            "fragment_scan_options": fragment_scan_options(
+                self._parquet_format_kwargs,
                 use_buffered_stream=True,
                 buffer_size=_PARQUET_FRAGMENT_BUFFER_SIZE,
             ),

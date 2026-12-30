@@ -9,6 +9,7 @@ from ``ray.data._internal.util``, so it can be imported from anywhere without
 creating import cycles.
 """
 
+import logging
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
 import pyarrow as pa
@@ -19,6 +20,8 @@ from ray.data._internal.util import GiB
 if TYPE_CHECKING:
     import pyarrow.dataset
     import pyarrow.parquet
+
+logger = logging.getLogger(__name__)
 
 # File extensions a Parquet datasource lists by default.
 PARQUET_FILE_EXTENSIONS: List[str] = ["parquet"]
@@ -36,6 +39,93 @@ READER_CPU_COUNT = env_integer("RAY_DATA_PARQUET_READER_CPU_COUNT", 1)
 
 # ``ParquetFileFormat`` options that only change the Arrow types of a read.
 _TYPE_OPTIONS = ("dictionary_columns", "binary_type", "list_type")
+
+# ``ParquetFileFormat`` options for reading a file's values. All others are options
+# of ``ParquetFragmentScanOptions``, except that object itself.
+_READ_OPTIONS = (*_TYPE_OPTIONS, "coerce_int96_timestamp_unit", "read_options")
+
+# PyArrow scan options that only tune a read; the V2 reader sets its own batch
+# size, readahead and threads, so it ignores them.
+IGNORED_SCAN_OPTIONS = frozenset(
+    {
+        "batch_size",
+        "batch_readahead",
+        "fragment_readahead",
+        "use_threads",
+        "cache_metadata",
+        "memory_pool",
+    }
+)
+
+
+def resolve_format_kwargs(options: Dict[str, Any]) -> Dict[str, Any]:
+    """The ``ParquetFileFormat`` kwargs for ``read_parquet``'s PyArrow options.
+
+    Args:
+        options: The options, named as in PyArrow's ``ParquetDataset``,
+            ``Scanner`` or ``ParquetFileFormat``.
+
+    Returns:
+        The kwargs, without the options that only tune a read.
+
+    Raises:
+        TypeError: For an option that PyArrow's Parquet format doesn't have.
+    """
+    import pyarrow.dataset as pds
+
+    ignored = sorted(IGNORED_SCAN_OPTIONS.intersection(options))
+    if ignored:
+        logger.warning(
+            "`read_parquet` ignores the PyArrow scan options %s: the reader sets "
+            "its own batch size, readahead and threads.",
+            ignored,
+        )
+    renamed = {
+        "read_dictionary": "dictionary_columns",
+        "fragment_scan_options": "default_fragment_scan_options",
+    }
+    kwargs = {
+        renamed.get(name, name): value
+        for name, value in options.items()
+        if name not in IGNORED_SCAN_OPTIONS
+    }
+    try:
+        pds.ParquetFileFormat(**kwargs)
+    except TypeError as e:
+        raise TypeError(f"`read_parquet` can't pass its options to PyArrow: {e}") from e
+    return kwargs
+
+
+def fragment_scan_options(
+    format_kwargs: Dict[str, Any], **defaults: Any
+) -> "pyarrow.dataset.ParquetFragmentScanOptions":
+    """The scan options in ``format_kwargs``, with ``defaults`` for those not set."""
+    import pyarrow.dataset as pds
+
+    options = format_kwargs.get("default_fragment_scan_options")
+    if options is not None:
+        return options
+    options = {k: v for k, v in format_kwargs.items() if k not in _READ_OPTIONS}
+    options.pop("default_fragment_scan_options", None)
+    return pds.ParquetFragmentScanOptions(**{**defaults, **options})
+
+
+def arrow_schema(
+    metadata: "pyarrow.parquet.FileMetaData", format_kwargs: Dict[str, Any]
+) -> pa.Schema:
+    """The Arrow schema of a file that is read with ``format_kwargs``."""
+    if not any(format_kwargs.get(name) for name in _READ_OPTIONS):
+        return metadata.schema.to_arrow_schema()
+
+    import pyarrow.dataset as pds
+
+    # PyArrow applies the options to a file only, so give it one with this footer.
+    footer = pa.BufferOutputStream()
+    metadata.write_metadata_file(footer)
+    file_format = pds.ParquetFileFormat(
+        **{k: v for k, v in format_kwargs.items() if k in _READ_OPTIONS}
+    )
+    return file_format.make_fragment(footer.getvalue()).physical_schema
 
 
 def read_format_kwargs(

@@ -372,6 +372,36 @@ def test_log_statistics_pruning_keeps_every_matching_row(clustered_table, predic
     assert _rows(_read(clustered_table).filter(expr=predicate)) == expected
 
 
+def test_reads_int96_timestamps_after_2262(tmp_path):
+    """Spark stores timestamps as INT96, which PyArrow reads in nanoseconds."""
+    path = tmp_path / "table"
+    utc = datetime.timezone.utc
+    table = pa.table(
+        {
+            "id": [1, 2],
+            "valid_to": pa.array(
+                [datetime.datetime(2024, 1, 2), datetime.datetime(9999, 12, 31)],
+                pa.timestamp("us", "UTC"),
+            ),
+        }
+    )
+    deltalake.write_deltalake(str(path), table)
+    (data_file,) = path.glob("*.parquet")
+    pq.write_table(table, data_file, use_deprecated_int96_timestamps=True)
+    (log_file,) = (path / "_delta_log").glob("*.json")
+    actions = [json.loads(line) for line in log_file.read_text().splitlines()]
+    for action in actions:
+        if "add" in action:
+            action["add"]["size"] = data_file.stat().st_size
+    log_file.write_text("\n".join(json.dumps(action) for action in actions))
+
+    assert _rows(_read(str(path))) == table.to_pylist()
+    later = _read(str(path)).filter(
+        expr=col("valid_to") > datetime.datetime(2025, 1, 1, tzinfo=utc)
+    )
+    assert later.select_columns(["id"]).take_all() == [{"id": 2}]
+
+
 def test_millisecond_timestamp_statistics_keep_matching_rows(tmp_path):
     """Spark and Databricks log timestamp statistics cut to milliseconds, so the
     log says 12:00:00.000 for a file whose only row is at 12:00:00.000500."""

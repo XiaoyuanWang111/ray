@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.dataset as pds
 import pyarrow.parquet as pq
 import pytest
 from pyarrow.fs import FSSpecHandler, PyFileSystem
@@ -848,6 +849,92 @@ def test_read_parquet_v2_dataset_kwargs_threads_through_to_scanner(
         "coerce_int96_timestamp_unit": "ms",
         "dictionary_columns": ["a"],
     }
+
+
+@pytest.fixture(params=["top-level", "dataset_kwargs"])
+def read_with_options(request, restore_ctx):
+    """``read_parquet`` with PyArrow options, passed in either supported way."""
+    restore_ctx.use_datasource_v2 = True
+
+    def read(path, options, **kwargs):
+        if request.param == "top-level":
+            return ray.data.read_parquet(str(path), **options, **kwargs)
+        with pytest.warns(DeprecationWarning, match="`dataset_kwargs`"):
+            return ray.data.read_parquet(str(path), dataset_kwargs=options, **kwargs)
+
+    return read
+
+
+@pytest.mark.parametrize("merge_schema", [False, True])
+def test_read_parquet_v2_coerces_int96_timestamps(
+    tmp_path, read_with_options, merge_schema
+):
+    # Nanoseconds, the default, end in the year 2262.
+    timestamps = [datetime.datetime(2024, 1, 2), datetime.datetime(9999, 12, 31)]
+    table = pa.table(
+        {
+            "timestamp": pa.array(timestamps, pa.timestamp("us")),
+            "nested": pa.array([[t] for t in timestamps], pa.list_(pa.timestamp("us"))),
+        }
+    )
+    pq.write_table(table, tmp_path / "f.parquet", use_deprecated_int96_timestamps=True)
+
+    ds = read_with_options(
+        tmp_path, {"coerce_int96_timestamp_unit": "us"}, merge_schema=merge_schema
+    )
+
+    assert ds.schema().types == [pa.timestamp("us"), pa.list_(pa.timestamp("us"))]
+    rows = sorted(ds.take_all(), key=lambda row: row["timestamp"])
+    assert [row["timestamp"] for row in rows] == timestamps
+    assert [list(row["nested"]) for row in rows] == [[t] for t in timestamps]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"page_checksum_verification": True},
+        {
+            "fragment_scan_options": pds.ParquetFragmentScanOptions(
+                page_checksum_verification=True
+            )
+        },
+    ],
+    ids=["option", "fragment_scan_options"],
+)
+def test_read_parquet_v2_verifies_page_checksums(tmp_path, read_with_options, options):
+    path = tmp_path / "f.parquet"
+    pq.write_table(
+        pa.table({"a": range(1000, 2000)}),
+        path,
+        compression="none",
+        use_dictionary=False,
+        write_page_checksum=True,
+    )
+    assert read_with_options(path, options).sum("a") == sum(range(1000, 2000))
+
+    data = bytearray(path.read_bytes())
+    data[data.index((1500).to_bytes(8, "little"))] ^= 1
+    path.write_bytes(data)
+    with pytest.raises(Exception, match="CRC checksum verification failed"):
+        read_with_options(path, options).take_all()
+
+
+def test_read_parquet_v2_rejects_unknown_options(tmp_path, read_with_options):
+    _write(tmp_path / "f.parquet", pa.table({"a": [1]}))
+    with pytest.raises(TypeError, match="unexpected keyword argument 'colums'"):
+        read_with_options(tmp_path, {"colums": ["a"]})
+
+
+def test_read_parquet_v2_ignores_tuning_options(
+    tmp_path, read_with_options, propagate_logs, caplog
+):
+    _write(tmp_path / "f.parquet", pa.table({"a": [1, 2, 3]}))
+    with caplog.at_level("WARNING"):
+        ds = read_with_options(tmp_path, {"batch_size": 1, "use_threads": False})
+    assert "ignores the PyArrow scan options ['batch_size', 'use_threads']" in (
+        caplog.text
+    )
+    assert _rows(ds) == [1, 2, 3]
 
 
 def test_read_parquet_v2_empty_dir_raises(tmp_path, restore_ctx):
