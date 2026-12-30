@@ -6,6 +6,7 @@ from ray.llm._internal.batch.stages.base import (
     StatefulStage,
     StatefulStageUDF,
 )
+from ray.llm._internal.batch.stages.common import maybe_convert_ndarray_to_list
 from ray.llm._internal.common.utils.download_utils import (
     NodeModelDownloadable,
     download_model_files,
@@ -86,6 +87,9 @@ class ChatTemplateUDF(StatefulStageUDF):
                 conversation = row["messages"].tolist()
             else:
                 conversation = row["messages"]
+            # Nested lists, such as the content parts and tool calls of a message, are
+            # ndarrays too. Transformers renders those as the text "<ndarray>".
+            conversation = maybe_convert_ndarray_to_list(conversation)
             add_generation_prompt = self._should_add_generation_prompt(conversation)
             # If we don't add a generation prompt, we should continue the final message.
             continue_final_message = not add_generation_prompt

@@ -2,8 +2,10 @@ import shutil
 import sys
 from unittest.mock import MagicMock, patch
 
+import pyarrow as pa
 import pytest
 
+from ray.data.block import BlockAccessor
 from ray.llm._internal.batch.stages.chat_template_stage import ChatTemplateUDF
 from ray.llm._internal.common.utils.download_utils import get_model_entrypoint
 
@@ -50,6 +52,31 @@ async def test_chat_template_udf_basic(mock_tokenizer_setup):
     assert len(results) == 1
     assert results[0]["prompt"] == "<chat>Hello AI</chat>"
     mock_tokenizer.apply_chat_template.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_chat_template_udf_nested_lists(mock_tokenizer_setup):
+    """The template gets the messages as they were before Ray Data stored them."""
+    mock_tokenizer = mock_tokenizer_setup
+    mock_tokenizer.apply_chat_template.return_value = "prompt"
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+        {"role": "user", "content": [{"type": "text", "text": "How are you?"}]},
+    ]
+    table = pa.table({"__data": [{"messages": messages}]})
+    batch = BlockAccessor.for_block(table).to_batch_format("numpy")
+
+    udf = ChatTemplateUDF(
+        data_column="__data",
+        expected_input_keys=["messages"],
+        model="test-model",
+    )
+    async for _ in udf(batch):
+        pass
+
+    # A comparison with `==` accepts an ndarray of one item, repr doesn't.
+    conversation = mock_tokenizer.apply_chat_template.call_args.args[0]
+    assert repr(conversation) == repr(messages)
 
 
 @pytest.mark.asyncio

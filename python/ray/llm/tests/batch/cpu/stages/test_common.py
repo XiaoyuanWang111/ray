@@ -3,7 +3,17 @@ import sys
 import numpy as np
 import pytest
 
-from ray.llm._internal.batch.stages.common import to_token_id_list
+from ray.llm._internal.batch.stages.common import (
+    maybe_convert_ndarray_to_list,
+    to_token_id_list,
+)
+
+
+def test_maybe_convert_ndarray_to_list_nested():
+    inner = np.array([{"enum": np.array(["a", "b"], dtype=object)}], dtype=object)
+    assert maybe_convert_ndarray_to_list({"anyOf": inner}) == {
+        "anyOf": [{"enum": ["a", "b"]}]
+    }
 
 
 @pytest.mark.parametrize(
