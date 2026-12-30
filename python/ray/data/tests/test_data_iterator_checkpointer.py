@@ -14,6 +14,7 @@ from ray.data._internal.block_batching.interfaces import Batch, BatchMetadata
 from ray.data.checkpoint.data_iterator_checkpointer import (
     RowIDBasedDataIteratorCheckpointer,
     RowIDBasedStateDict,
+    prepare_checkpoint_files,
 )
 from ray.data.checkpoint.interfaces import DatasetCheckpointConfig
 from ray.data.tests.conftest import *  # noqa
@@ -314,6 +315,48 @@ def test_end_epoch(tmp_path, delete_checkpoints_after_epoch):
     }
 
 
+def test_end_epoch_keeps_files_of_latest_state_dict(tmp_path):
+    """Test that the checkpoint files that the latest state dict needs outlive
+    their epoch.
+
+    The run may fail in the next epoch before it saves another state dict.
+    """
+    checkpointer = RowIDBasedDataIteratorCheckpointer(
+        checkpoint_config=DatasetCheckpointConfig(
+            checkpoint_path=str(tmp_path), id_column="id"
+        )
+    )
+
+    def run_epoch(row_ids: List[int], save: bool):
+        checkpointer.start_epoch()
+        checkpointer.record_yielded_batch(_create_batch(row_ids))
+        state_dict = checkpointer.state_dict() if save else None
+        checkpointer.end_epoch()
+        if checkpointer._delete_task is not None:
+            checkpointer._delete_task.result()
+        return state_dict
+
+    def epochs_on_storage():
+        return {path.name for path in tmp_path.glob("rank=0/epoch=*")}
+
+    state_dict = run_epoch([1, 2], save=True)
+    assert read_checkpoint_files_for_state_dict(state_dict, tmp_path) == [1, 2]
+
+    # An epoch without a state dict doesn't change which files are needed.
+    run_epoch([3, 4], save=False)
+    assert epochs_on_storage() == {"epoch=0"}
+    assert read_checkpoint_files_for_state_dict(state_dict, tmp_path) == [1, 2]
+
+    state_dict = run_epoch([5, 6], save=True)
+    assert epochs_on_storage() == {"epoch=2"}
+    assert read_checkpoint_files_for_state_dict(state_dict, tmp_path) == [5, 6]
+
+    # A state dict from an epoch boundary needs no files.
+    checkpointer.state_dict()
+    run_epoch([7, 8], save=False)
+    assert epochs_on_storage() == set()
+
+
 def test_unfinished_epoch(tmp_path):
     """Test that the checkpointer correctly handles starting a new epoch
     after an unfinished one.
@@ -457,6 +500,85 @@ def test_load_state_dict_from_start_or_end_of_epoch(tmp_path):
         "epoch_idx": 1,
         "checkpoint_idx": -1,
     }
+
+
+@pytest.mark.parametrize("delete_checkpoints_after_epoch", [True, False])
+@pytest.mark.parametrize("mid_epoch", [True, False])
+def test_prepare_checkpoint_files_with_fewer_workers(
+    tmp_path, mid_epoch, delete_checkpoints_after_epoch
+):
+    """Test that files that ranks of a larger, failed run wrote after the restored
+    state are deleted. Otherwise the next restore would skip their rows.
+    """
+    config = DatasetCheckpointConfig(
+        checkpoint_path=str(tmp_path),
+        id_column="id",
+        delete_checkpoints_after_epoch=delete_checkpoints_after_epoch,
+    )
+    for rank in range(3):
+        for epoch in range(3):
+            for checkpoint in range(3):
+                path = tmp_path / f"rank={rank}/epoch={epoch}/checkpoint={checkpoint}"
+                path.mkdir(parents=True)
+                (path / "chunk_0.parquet").touch()
+
+    prepare_checkpoint_files(
+        config,
+        world_size=2,
+        state_dict=RowIDBasedStateDict(
+            epoch_idx=1,
+            checkpoint_idx=1 if mid_epoch else -1,
+            root_checkpoint_path=str(tmp_path),
+            id_column="id",
+        ),
+    )
+
+    def files_of(rank: int):
+        return {
+            (int(path.parts[-3][-1]), int(path.parts[-2][-1]))
+            for path in tmp_path.glob(f"rank={rank}/*/*/*.parquet")
+        }
+
+    earlier = set() if delete_checkpoints_after_epoch else {(0, c) for c in range(3)}
+    # Workers replace the newer files of their own rank themselves.
+    newer = {(e, c) for e in (1, 2) for c in range(3)}
+    assert files_of(0) == files_of(1) == earlier | newer
+    assert files_of(2) == earlier | ({(1, 0), (1, 1)} if mid_epoch else set())
+
+
+def test_prepare_checkpoint_files_without_state_dict(tmp_path):
+    """Test that a run that starts over ignores all files of a larger, failed run."""
+    config = DatasetCheckpointConfig(checkpoint_path=str(tmp_path), id_column="id")
+    # Nothing to do if the path doesn't exist yet.
+    prepare_checkpoint_files(
+        DatasetCheckpointConfig(checkpoint_path=str(tmp_path / "x"), id_column="id"),
+        world_size=1,
+    )
+
+    for rank in range(2):
+        path = tmp_path / f"rank={rank}/epoch=0/checkpoint=0"
+        path.mkdir(parents=True)
+        (path / "chunk_0.parquet").touch()
+    prepare_checkpoint_files(config, world_size=1)
+    assert [p.parent.parent.parent.name for p in tmp_path.rglob("*.parquet")] == [
+        "rank=0"
+    ]
+
+
+def test_prepare_checkpoint_files_raises_if_missing(tmp_path):
+    """Test that a mid-epoch state dict without its files raises an error instead of
+    starting the epoch from the beginning.
+    """
+    config = DatasetCheckpointConfig(checkpoint_path=str(tmp_path), id_column="id")
+    checkpointer = RowIDBasedDataIteratorCheckpointer(checkpoint_config=config)
+    checkpointer.start_epoch()
+    checkpointer.record_yielded_batch(_create_batch([1, 2, 3]))
+    state_dict = RowIDBasedStateDict.from_dict(checkpointer.state_dict())
+    prepare_checkpoint_files(config, world_size=1, state_dict=state_dict)
+
+    (tmp_path / "rank=0/epoch=0/checkpoint=0/chunk_0.parquet").unlink()
+    with pytest.raises(FileNotFoundError, match="middle of epoch 0"):
+        prepare_checkpoint_files(config, world_size=1, state_dict=state_dict)
 
 
 @pytest.mark.parametrize(

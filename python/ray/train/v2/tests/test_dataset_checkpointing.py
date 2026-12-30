@@ -245,6 +245,66 @@ def test_e2e_with_ray_train(
     trainer.fit()
 
 
+@pytest.mark.parametrize("push_based", [False, True])
+def test_restore_from_previous_epoch(ray_start_4_cpus, tmp_path, push_based):
+    """Test a failure in epoch 1 before the first checkpoint of that epoch.
+
+    The run restores from the middle of epoch 0, which has already ended, and must
+    only iterate over the rest of it.
+    """
+    num_batches_per_worker, batch_size, world_size = 5, 10, 2
+    total_rows = num_batches_per_worker * batch_size * world_size
+
+    def train_fn(config):
+        rank = ray.train.get_context().get_world_rank()
+        checkpoint = ray.train.get_checkpoint()
+        state = load_dict_checkpoint(checkpoint) if checkpoint else {}
+        ds_iter = ray.train.get_dataset_shard(
+            "train", state_dict=state.get("data_state")
+        )
+
+        for epoch in range(state.get("epoch", 0), 2):
+            seen_ids = state.pop("seen_ids", [])
+            for batch in ds_iter.iter_batches(batch_size=batch_size):
+                if epoch == 1 and not checkpoint:
+                    raise RuntimeError("Injected failure at the start of epoch 1")
+                seen_ids.extend(batch["id"].tolist())
+                if epoch == 0 and len(seen_ids) == 3 * batch_size:
+                    data = {
+                        "epoch": epoch,
+                        "seen_ids": seen_ids,
+                        "data_state": ds_iter.state_dict(),
+                    }
+                    with create_dict_checkpoint(data) as new_checkpoint:
+                        ray.train.report(
+                            {}, checkpoint=new_checkpoint if rank == 0 else None
+                        )
+            (tmp_path / f"{epoch}_{rank}.json").write_text(json.dumps(len(seen_ids)))
+
+    DataParallelTrainer(
+        train_fn,
+        scaling_config=ray.train.ScalingConfig(num_workers=world_size),
+        datasets={"train": ray.data.range(total_rows)},
+        run_config=ray.train.RunConfig(
+            storage_path=str(tmp_path / "train"),
+            failure_config=ray.train.FailureConfig(max_failures=1),
+        ),
+        dataset_config=make_data_config(
+            push_based,
+            dataset_checkpoint_configs={
+                "train": DatasetCheckpointConfig(id_column="id")
+            },
+        ),
+    ).fit()
+
+    for epoch in range(2):
+        seen_rows = [
+            json.loads((tmp_path / f"{epoch}_{rank}.json").read_text())
+            for rank in range(world_size)
+        ]
+        assert seen_rows == [num_batches_per_worker * batch_size] * world_size
+
+
 def test_default_checkpoint_path(tmp_path):
     """Test that the default checkpoint path is updated to
     `storage_path/name/ray_data_checkpoints/{dataset_name}`.

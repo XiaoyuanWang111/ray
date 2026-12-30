@@ -302,9 +302,10 @@ class DatasetCheckpointConfig:
             when `checkpoint_path` is also unset. Otherwise, the filesystem is
             inferred from `checkpoint_path`.
         delete_checkpoints_after_epoch: If True, automatically delete checkpoint
-            data after each epoch completion. This allows for fault tolerance from
-            the latest checkpoint. If you intend to resume from a checkpoint prior
-            to the latest epoch, set this to False. Defaults to True.
+            data after each epoch completion, except for the data that the latest
+            state dict needs. This allows for fault tolerance from the latest
+            checkpoint. If you intend to resume from an earlier checkpoint, set this
+            to False. Defaults to True.
     """
 
     id_column: str

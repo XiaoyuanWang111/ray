@@ -244,6 +244,9 @@ class DataIterator(abc.ABC):
         This snapshot is useful upon restoration for resuming the dataset
         and iterator to the same state.
 
+        In distributed training, call this method on every worker, even if only one
+        of them saves the result. Each worker records the rows that it has seen.
+
         Returns:
             A dictionary containing the state of the iterator.
 

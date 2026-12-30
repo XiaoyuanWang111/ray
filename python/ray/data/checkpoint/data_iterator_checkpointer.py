@@ -5,7 +5,7 @@ import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from queue import Queue
-from typing import Any, ClassVar, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List, Optional, Set, Tuple
 
 import pyarrow as pa
 import pyarrow.fs
@@ -178,6 +178,99 @@ class RowIDBasedStateDict:
         }
 
 
+def _resolve_checkpoint_path(
+    checkpoint_config: DatasetCheckpointConfig,
+) -> Tuple[pyarrow.fs.FileSystem, str]:
+    """Return the filesystem and the path on it of the checkpoint directory."""
+    if checkpoint_config.override_filesystem:
+        # Convert the URI (e.g., `s3://bucket/path`) to the path form that
+        # pyarrow filesystems expect, matching `FileSystem.from_uri` below.
+        return checkpoint_config.override_filesystem, _filesystem_root_from_uri(
+            checkpoint_config.checkpoint_path
+        )
+    return pyarrow.fs.FileSystem.from_uri(checkpoint_config.checkpoint_path)
+
+
+def prepare_checkpoint_files(
+    checkpoint_config: DatasetCheckpointConfig,
+    world_size: int,
+    state_dict: Optional[RowIDBasedStateDict] = None,
+) -> None:
+    """Make the checkpoint files on storage match the state that a run starts from.
+
+    Call this once for all workers, before any of them starts to iterate.
+
+    Files that are newer than the state belong to a run that failed, and a later
+    restore must not count their rows as seen. Each worker replaces the files of its
+    own rank as it goes, so only those of ranks that no longer exist are deleted here.
+    With `delete_checkpoints_after_epoch`, files of earlier epochs are deleted too.
+
+    Args:
+        checkpoint_config: The checkpoint configuration for the data iterator.
+        world_size: The number of workers of the run that starts.
+        state_dict: The state that the run starts from, if any.
+
+    Raises:
+        FileNotFoundError: If the files that the state needs don't exist. Without
+            them, the epoch would silently start from the beginning.
+    """
+    from ray.train.v2._internal.execution.storage import delete_fs_path
+
+    fs, root = _resolve_checkpoint_path(checkpoint_config)
+    epoch_idx, checkpoint_idx = (
+        (state_dict.epoch_idx, state_dict.checkpoint_idx) if state_dict else (0, -1)
+    )
+
+    def list_dirs(path: str, key: str) -> Dict[int, str]:
+        """Map the values of the `{key}={value}` directories in `path` to their paths."""
+        dirs = {}
+        for info in fs.get_file_info(
+            pyarrow.fs.FileSelector(path, allow_not_found=True)
+        ):
+            name, _, value = info.base_name.partition("=")
+            if name == key and value.isdigit():
+                dirs[int(value)] = info.path
+        return dirs
+
+    found_files = False
+    for rank, rank_dir in list_dirs(root, RowIDBasedStateDict.RANK_PATH_KEY).items():
+        epoch_dirs = list_dirs(rank_dir, RowIDBasedStateDict.EPOCH_PATH_KEY)
+        checkpoint_dirs = (
+            list_dirs(
+                epoch_dirs[epoch_idx], RowIDBasedStateDict.CHECKPOINT_IDX_PATH_KEY
+            )
+            if epoch_idx in epoch_dirs
+            else {}
+        )
+        if checkpoint_idx in checkpoint_dirs:
+            found_files = found_files or any(
+                info.is_file
+                for info in fs.get_file_info(
+                    pyarrow.fs.FileSelector(checkpoint_dirs[checkpoint_idx])
+                )
+            )
+        obsolete_dirs = []
+        if rank >= world_size:
+            obsolete_dirs += [d for e, d in epoch_dirs.items() if e > epoch_idx]
+            obsolete_dirs += [
+                d for c, d in checkpoint_dirs.items() if c > checkpoint_idx
+            ]
+        if checkpoint_config.delete_checkpoints_after_epoch:
+            obsolete_dirs += [d for e, d in epoch_dirs.items() if e < epoch_idx]
+        for obsolete_dir in obsolete_dirs:
+            delete_fs_path(fs, obsolete_dir)
+
+    if state_dict and state_dict.should_restore() and not found_files:
+        raise FileNotFoundError(
+            f"The data iterator state is from the middle of epoch {epoch_idx}, but its "
+            f"checkpoint files (checkpoint {checkpoint_idx}) don't exist in {root!r}. "
+            "Without them, the rows that were already seen can't be skipped. "
+            "To restore from states of earlier epochs, set "
+            "`DatasetCheckpointConfig(delete_checkpoints_after_epoch=False)`. "
+            "To start the epoch from the beginning instead, don't pass the state dict."
+        )
+
+
 class RowIDBasedDataIteratorCheckpointer(DataIteratorCheckpointer):
     """Data iterator checkpointer that records yielded row IDs as checkpoint files.
 
@@ -271,17 +364,9 @@ class RowIDBasedDataIteratorCheckpointer(DataIteratorCheckpointer):
 
         self._checkpoint_config = checkpoint_config
         self._id_column = checkpoint_config.id_column
-        if checkpoint_config.override_filesystem:
-            self._fs = checkpoint_config.override_filesystem
-            # Convert the URI (e.g., `s3://bucket/path`) to the path form that
-            # pyarrow filesystems expect, matching `FileSystem.from_uri` below.
-            self._checkpoint_path_unwrapped = _filesystem_root_from_uri(
-                checkpoint_config.checkpoint_path
-            )
-        else:
-            self._fs, self._checkpoint_path_unwrapped = pyarrow.fs.FileSystem.from_uri(
-                checkpoint_config.checkpoint_path
-            )
+        self._fs, self._checkpoint_path_unwrapped = _resolve_checkpoint_path(
+            checkpoint_config
+        )
 
         # TODO(xgui): _epoch_idx should not be tracked here, instead it should be retrieved from the base dataset.
         self._epoch_idx = 0
@@ -307,6 +392,11 @@ class RowIDBasedDataIteratorCheckpointer(DataIteratorCheckpointer):
         self._delete_threadpool: Optional[ThreadPoolExecutor] = None
         # Task for deleting completed epoch checkpoints.
         self._delete_task: Optional[Future] = None
+        # Completed epochs whose checkpoint files are not deleted yet.
+        self._undeleted_epochs: Set[int] = set()
+        # The epoch whose checkpoint files are needed to restore from the latest
+        # state dict. None if that state dict was captured at an epoch boundary.
+        self._epoch_to_restore: Optional[int] = None
 
         # Whether the thread attributes have been initialized.
         self._threads_initialized = False
@@ -315,6 +405,8 @@ class RowIDBasedDataIteratorCheckpointer(DataIteratorCheckpointer):
         if state_dict:
             self._epoch_idx = state_dict.epoch_idx
             self._latest_committed_checkpoint_idx = state_dict.checkpoint_idx
+            if state_dict.should_restore():
+                self._epoch_to_restore = state_dict.epoch_idx
 
     def _init_threads(self):
         """Initialize background threads for flushing row IDs to checkpoint files
@@ -527,7 +619,12 @@ class RowIDBasedDataIteratorCheckpointer(DataIteratorCheckpointer):
         self._flush_all_staged_row_ids()
 
         if self._checkpoint_config.delete_checkpoints_after_epoch:
-            self._delete_completed_epoch_checkpoints(epoch_idx=self._epoch_idx)
+            # The run may still fail before it saves a state dict in the next epoch,
+            # and then it restores from the latest one. Keep the files for that.
+            self._undeleted_epochs.add(self._epoch_idx)
+            for epoch_idx in self._undeleted_epochs - {self._epoch_to_restore}:
+                self._delete_completed_epoch_checkpoints(epoch_idx=epoch_idx)
+                self._undeleted_epochs.remove(epoch_idx)
 
         self._epoch_idx += 1
         self._latest_committed_checkpoint_idx = -1
@@ -554,8 +651,11 @@ class RowIDBasedDataIteratorCheckpointer(DataIteratorCheckpointer):
             checkpoint_idx=self._latest_committed_checkpoint_idx,
             root_checkpoint_path=self._checkpoint_path_unwrapped,
             id_column=self._id_column,
-        ).to_dict()
-        return state_dict
+        )
+        self._epoch_to_restore = (
+            state_dict.epoch_idx if state_dict.should_restore() else None
+        )
+        return state_dict.to_dict()
 
     def _setup_new_checkpoint_directory(self, new_checkpoint_dir: str):
         """Setup a new checkpoint directory.

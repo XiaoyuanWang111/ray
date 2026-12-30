@@ -76,12 +76,18 @@ class DatasetManager:
         from ray.data.checkpoint.data_iterator_checkpointer import (
             RowIDBasedDataIteratorCheckpointer,
             RowIDBasedStateDict,
+            prepare_checkpoint_files,
         )
 
         state_dict = (
             RowIDBasedStateDict.from_dict(dataset_info.state_dict)
             if dataset_info.state_dict
             else None
+        )
+        prepare_checkpoint_files(
+            self._dataset_checkpoint_configs[dataset_info.dataset_name],
+            world_size=len(dataset_iterators),
+            state_dict=state_dict,
         )
         for rank, dataset_iterator in enumerate(dataset_iterators):
             checkpointer = RowIDBasedDataIteratorCheckpointer(
